@@ -26,6 +26,9 @@ function T = GabrielBridge(data, attributes, varargin)
 %     'ConfigPath'   - (string) Path to api_config.json.
 %     'NRuns'        - (integer) Number of runs/passes. Default: 1.
 %     'ResetFiles'   - (logical) Ignore existing cache. Default: true.
+%     'AllowMoreSettings' - (logical) Allow response-level settings (e.g. temperature)
+%                      for non-legacy models except forbidden reasoning models.
+
 %
 %   EXAMPLE:
 %     % Classification
@@ -33,6 +36,7 @@ function T = GabrielBridge(data, attributes, varargin)
 %     T = gabriel_rate({'Good'}, labels, 'Task', 'classify');
 
 % 1. Parse Inputs
+scriptDir = fileparts(mfilename("fullpath"));
 p = inputParser;
 p.KeepUnmatched = true;
 addRequired(p, 'data');
@@ -42,12 +46,14 @@ addParameter(p, 'ColumnName', '', @ischar);
 addParameter(p, 'CircleColumnName', '', @ischar);
 addParameter(p, 'SquareColumnName', '', @ischar);
 addParameter(p, 'SaveDir', './gabriel_results', @ischar);
-addParameter(p, 'ConfigPath', fullfile(pwd, 'api_config.json'), @ischar);
+addParameter(p, 'ConfigPath', fullfile(scriptDir, 'api_config.json'), @ischar);
 addParameter(p, 'ProfileName', '', @ischar);
 addParameter(p, 'NRuns', 1, @isnumeric);
 addParameter(p, 'NParallels', [], @isnumeric);
 addParameter(p, 'ResetFiles', true, @islogical);
+addParameter(p, 'AllowMoreSettings', false, @islogical);
 parse(p, data, attributes, varargin{:});
+
 
 taskType = lower(p.Results.Task);
 
@@ -101,11 +107,13 @@ end
 
 % 3. Python Environment Setup
 % Add project root (for gabriel_wrapper.py) and src/ (for gabriel package)
-scriptDir = fileparts(mfilename("fullpath"));
+% scriptDir already computed above (before inputParser)
 srcDir = fullfile(scriptDir, "src");
+gabDir = fullfile(scriptDir, "src\gabriel");
 P = py.sys.path;
 if count(P, scriptDir) == 0, insert(P, int32(0), scriptDir); end
 if count(P, srcDir) == 0, insert(P, int32(0), srcDir); end
+if count(P, gabDir) == 0, insert(P, int32(0), gabDir); end
 
 % 4. Call GABRIEL Wrapper
 pyKwargsCell = {'reset_files', p.Results.ResetFiles, 'n_runs', int32(p.Results.NRuns)};
@@ -113,13 +121,20 @@ if ~isempty(colName), pyKwargsCell(end+1:end+2) = {'column_name', colName}; end
 if ~isempty(p.Results.CircleColumnName), pyKwargsCell(end+1:end+2) = {'circle_column_name', p.Results.CircleColumnName}; end
 if ~isempty(p.Results.SquareColumnName), pyKwargsCell(end+1:end+2) = {'square_column_name', p.Results.SquareColumnName}; end
 if ~isempty(p.Results.NParallels), pyKwargsCell(end+1:end+2) = {'n_parallels', int32(p.Results.NParallels)}; end
+if p.Results.AllowMoreSettings, pyKwargsCell(end+1:end+2) = {'allow_more_settings', true}; end
 
 % Add unmatched
 unmatched = p.Unmatched;
 fn = fieldnames(unmatched);
 for i = 1:length(fn)
-    pyKwargsCell(end+1:end+2) = {fn{i}, unmatched.(fn{i})}; %#ok<AGROW>
+    f = fn{i};
+    fNorm = strrep(f, '_', '');  % Remove underscores for comparison
+    if strcmpi(fNorm, 'allowmoresettings')
+        continue;
+    end
+    pyKwargsCell(end+1:end+2) = {f, unmatched.(f)}; %#ok<AGROW>
 end
+
 
 pyKwargs = pyargs(pyKwargsCell{:});
 
@@ -129,6 +144,13 @@ try
         p.Results.ConfigPath, p.Results.ProfileName, pyKwargs);
 
     % 5. Convert Results back to MATLAB
+    % Prefer reading from CSV file directly (much faster for large data)
+    T = readResultFromCSV(p.Results.SaveDir, taskType, p.Unmatched);
+    if ~isempty(T)
+        return;
+    end
+    
+    % Fallback to Python dict conversion
     if isa(res, 'py.dict')
         T = pyDictToTable(res);
     elseif isa(res, 'py.bool') || isa(res, 'py.int') || isa(res, 'py.float') || isa(res, 'py.str')
@@ -141,6 +163,52 @@ catch ME
     fprintf('Error in GABRIEL %s: %s\n', taskType, ME.message);
     rethrow(ME);
 end
+end
+
+function T = readResultFromCSV(saveDir, taskType, unmatched)
+% Read result directly from CSV file (faster than Python dict conversion)
+% Returns empty if file not found
+
+    % Determine default file name based on task type
+    defaultNames = struct(...
+        'rate', 'ratings', ...
+        'classify', 'classification', ...
+        'extract', 'extraction', ...
+        'rank', 'rankings', ...
+        'codify', 'codification', ...
+        'paraphrase', 'paraphrases', ...
+        'compare', 'comparisons', ...
+        'discover', 'discoveries', ...
+        'bucket', 'buckets', ...
+        'seed', 'seeds', ...
+        'ideate', 'ideas', ...
+        'deidentify', 'deidentified', ...
+        'filter', 'filtered', ...
+        'whatever', 'whatever');
+    
+    % Check if user specified custom file_name
+    if isfield(unmatched, 'file_name')
+        baseName = unmatched.file_name;
+        [~, baseName, ~] = fileparts(baseName);
+    elseif isfield(defaultNames, taskType)
+        baseName = defaultNames.(taskType);
+    else
+        baseName = taskType;
+    end
+    
+    % Try to read the cleaned CSV file
+    csvPath = fullfile(saveDir, [baseName '_cleaned.csv']);
+    if exist(csvPath, 'file')
+        try
+            T = readtable(csvPath, 'TextType', 'string', 'VariableNamingRule', 'preserve');
+            fprintf('[GabrielBridge] Loaded results from: %s\n', csvPath);
+            return;
+        catch readErr
+            fprintf('[GabrielBridge] Warning: Failed to read CSV: %s\n', readErr.message);
+        end
+    end
+    
+    T = [];  % Return empty to trigger fallback
 end
 
 function T = pyDictToTable(py_dict)
@@ -166,4 +234,3 @@ for i = 1:length(mat_keys)
     end
 end
 end
-
